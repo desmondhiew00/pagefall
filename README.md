@@ -19,7 +19,7 @@ PageFall opens a folder of images or a `.cbz`/`.zip` archive and shows every pag
 - Pinch to zoom (1×–8×), or ⌘= / ⌘- / ⌘0.
 - Fit Width or Fit Height, plus a max page width slider. The page column is always centered.
 - Natural sort by file name (`2` comes before `10`).
-- Page number overlay that fades out, so it's visible in full screen too.
+- Page number overlay that fades out; shown in full screen by default (Settings → Page number: Off / Full Screen Only / Always).
 
 **Library**
 - Opens a folder, a single image (starts at that image), or a `.cbz`/`.zip` archive.
@@ -159,6 +159,7 @@ Open **PageFall → Settings…** (⌘,):
 | Page fit | Fit Width / Fit Height |
 | Max page width | 30–100% of the window |
 | Scroll speed | 0.5×, 0.75×, 1×, 1.5×, 2×, 3× |
+| Page number | Off / Full Screen Only (default) / Always |
 | Thumbnail sidebar | On / off |
 
 ## Where data lives

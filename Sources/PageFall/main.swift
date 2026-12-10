@@ -231,13 +231,19 @@ enum Settings {
         set { UserDefaults.standard.set(newValue, forKey: "lastChapter") }
     }
     /// Chapters open in windows at quit, restored at next launch.
+    /// Page number overlay while reading: 0 off, 1 full screen only, 2 always.
+    static let pageNumberModes = ["Off", "Full Screen Only", "Always"]
+    static var pageNumber: Int {
+        get { UserDefaults.standard.integer(forKey: "pageNumber") }
+        set { UserDefaults.standard.set(newValue, forKey: "pageNumber") }
+    }
     static var openWindows: [String] {
         get { UserDefaults.standard.stringArray(forKey: "openWindows") ?? [] }
         set { UserDefaults.standard.set(newValue, forKey: "openWindows") }
     }
     static func register() {
         UserDefaults.standard.register(defaults: ["scrollSpeed": 1.0, "showThumbs": true,
-                                                  "fitHeight": false, "maxWidth": 1.0])
+                                                  "fitHeight": false, "maxWidth": 1.0, "pageNumber": 1])
     }
 }
 
@@ -743,7 +749,10 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTabl
             currentPage = center
             let name = chapter?.lastPathComponent ?? ""
             window?.title = "\(name) — \(center + 1)/\(pages.count)"
-            flashHUD("\(center + 1) / \(pages.count)")
+            let fullScreen = window?.styleMask.contains(.fullScreen) == true
+            if Settings.pageNumber == 2 || (Settings.pageNumber == 1 && fullScreen) {
+                flashHUD("\(center + 1) / \(pages.count)")
+            }
             thumbTable.selectRowIndexes([center], byExtendingSelection: false)
             centerThumb(center)
             savePosition()
@@ -854,6 +863,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private var settingsWindow: NSWindow?
     private let fitPopup = NSPopUpButton()
     private let speedPopup = NSPopUpButton()
+    private let pageNumberPopup = NSPopUpButton()
     private let widthSlider = NSSlider(value: 100, minValue: 30, maxValue: 100, target: nil, action: nil)
     private let widthLabel = NSTextField(labelWithString: "")
     private let thumbsCheck = NSButton(checkboxWithTitle: "Show thumbnail sidebar", target: nil, action: nil)
@@ -977,6 +987,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     @objc func setScrollSpeed(_ item: NSMenuItem) { applySpeed(item.representedObject as? Double ?? 1) }
     @objc private func speedPopupChanged(_ s: NSPopUpButton) { applySpeed(Settings.speeds[s.indexOfSelectedItem]) }
+    @objc private func pageNumberPopupChanged(_ s: NSPopUpButton) { Settings.pageNumber = s.indexOfSelectedItem }
 
     private func applySpeed(_ k: Double) {
         Settings.scrollSpeed = k
@@ -1006,6 +1017,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             speedPopup.addItems(withTitles: Settings.speeds.map { "\($0.formatted())×" })
             speedPopup.target = self
             speedPopup.action = #selector(speedPopupChanged(_:))
+            pageNumberPopup.addItems(withTitles: Settings.pageNumberModes)
+            pageNumberPopup.target = self
+            pageNumberPopup.action = #selector(pageNumberPopupChanged(_:))
             widthSlider.target = self
             widthSlider.action = #selector(widthChanged(_:))
             widthSlider.widthAnchor.constraint(equalToConstant: 180).isActive = true
@@ -1018,6 +1032,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 [label("Page fit:"), fitPopup],
                 [label("Max page width:"), NSStackView(views: [widthSlider, widthLabel])],
                 [label("Scroll speed:"), speedPopup],
+                [label("Page number:"), pageNumberPopup],
                 [NSGridCell.emptyContentView, thumbsCheck],
             ])
             grid.rowSpacing = 12
@@ -1051,6 +1066,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         guard settingsWindow != nil else { return }
         fitPopup.selectItem(at: Settings.fitHeight ? 1 : 0)
         speedPopup.selectItem(at: Settings.speeds.firstIndex(of: Settings.scrollSpeed) ?? 2)
+        pageNumberPopup.selectItem(at: Settings.pageNumber)
         widthSlider.doubleValue = Settings.maxWidth * 100
         widthLabel.stringValue = "\(Int((Settings.maxWidth * 100).rounded()))%"
         thumbsCheck.state = Settings.showThumbs ? .on : .off
