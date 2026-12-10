@@ -1,0 +1,27 @@
+# Push a tag like v1.2.0 → builds a universal PageFall.app and publishes it as a GitHub Release.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build universal app
+        run: make dist VERSION="${GITHUB_REF_NAME#v}"
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/PageFall-*.zip dist/PageFall-*.zip.sha256 \
+            --title "PageFall ${GITHUB_REF_NAME#v}" \
+            --generate-notes \
+            --notes "**Install:** unzip, move PageFall.app to Applications. First launch needs one approval: see the README, section \"First launch\"."
