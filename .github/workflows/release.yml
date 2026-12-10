@@ -14,6 +14,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Validate tag
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Tag must look like v1.2.3, got: $GITHUB_REF_NAME"; exit 1; }
+
       - name: Build universal app
         run: make dist VERSION="${GITHUB_REF_NAME#v}"
 

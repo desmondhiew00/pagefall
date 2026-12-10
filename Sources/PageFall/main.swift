@@ -75,9 +75,10 @@ enum Library {
     static func images(in dir: URL, recursive: Bool) -> [URL] {
         guard recursive else { return naturalSort(contents(dir).filter(isImage)) }
         var out: [URL] = []
-        let e = FileManager.default.enumerator(at: dir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
+        let e = FileManager.default.enumerator(at: dir, includingPropertiesForKeys: [.isSymbolicLinkKey], options: [.skipsHiddenFiles])
         while let u = e?.nextObject() as? URL {
             if u.lastPathComponent == "__MACOSX" { e?.skipDescendants(); continue }
+            if (try? u.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink == true { continue }  // could point outside
             if isImage(u) { out.append(u) }
         }
         return naturalSort(out)
@@ -88,8 +89,27 @@ enum Library {
         naturalSort(contents(dir).filter { isArchive($0) || isDir($0) })
     }
 
+    /// True if the archive stores any symlink entry (or can't be listed). Comics never need symlinks,
+    /// and unzip would recreate them: a link to a folder outside the cache followed by an entry
+    /// written "through" it could escape the extraction directory.
+    static func hasSymlinks(_ url: URL) -> Bool {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/zipinfo")
+        p.arguments = [url.path]
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardInput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return true }
+        let listing = out.fileHandleForReading.readDataToEndOfFile()   // read before waiting: avoids pipe deadlock
+        p.waitUntilExit()
+        guard p.terminationStatus <= 1 else { return true }            // 1 = warnings only
+        // Entry lines start with the Unix mode string; symlinks start with "l".
+        return String(decoding: listing, as: UTF8.self).split(separator: "\n").contains { $0.hasPrefix("l") }
+    }
+
     /// Unzips into ~/Library/Caches/PageFall/<hash of path+mtime+size>; reuses earlier extraction.
-    /// Info-ZIP unzip strips "../" and leading "/" so entries can't escape the target dir.
+    /// Info-ZIP unzip strips "../" and leading "/"; archives with symlinks are refused (see hasSymlinks).
     static func extract(_ url: URL) -> URL? {
         let fm = FileManager.default
         guard let attrs = try? fm.attributesOfItem(atPath: url.path) else { return nil }
@@ -101,6 +121,7 @@ enum Library {
             try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: dst.path)  // keep fresh for pruning
             return dst
         }
+        guard !hasSymlinks(url) else { return nil }
         let tmp = root.appendingPathComponent(name + ".partial", isDirectory: true)
         try? fm.removeItem(at: tmp)
         guard (try? fm.createDirectory(at: tmp, withIntermediateDirectories: true)) != nil else { return nil }

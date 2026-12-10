@@ -4,6 +4,7 @@ ARCHFLAGS  ?=
 BIN        ?= .build/release/PageFall
 VERSION    ?= $(shell /usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" Info.plist)
 ZIP        := dist/PageFall-$(VERSION).zip
+export VERSION   # dist validates it from the environment before make interpolates it anywhere
 ICONSET    := .build/AppIcon.iconset
 LSREGISTER := /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 
@@ -42,6 +43,7 @@ uninstall:
 ## dist: universal (Apple Silicon + Intel) app, version-stamped, zipped → dist/PageFall-<version>.zip
 ##       make dist VERSION=1.2.0
 dist:
+	@printf '%s' "$$VERSION" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+' || { echo "VERSION must look like 1.2.3"; exit 1; }
 	$(MAKE) app ARCHFLAGS="--arch arm64 --arch x86_64" BIN=.build/apple/Products/Release/PageFall
 	/usr/libexec/PlistBuddy -c "Set CFBundleShortVersionString $(VERSION)" -c "Set CFBundleVersion $(VERSION)" $(APP)/Contents/Info.plist
 	codesign --force --sign - $(APP)   # re-sign: Info.plist changed
