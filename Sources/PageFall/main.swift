@@ -230,6 +230,11 @@ enum Settings {
         get { UserDefaults.standard.dictionary(forKey: "lastChapter") as? [String: String] ?? [:] }
         set { UserDefaults.standard.set(newValue, forKey: "lastChapter") }
     }
+    /// Chapters open in windows at quit, restored at next launch.
+    static var openWindows: [String] {
+        get { UserDefaults.standard.stringArray(forKey: "openWindows") ?? [] }
+        set { UserDefaults.standard.set(newValue, forKey: "openWindows") }
+    }
     static func register() {
         UserDefaults.standard.register(defaults: ["scrollSpeed": 1.0, "showThumbs": true,
                                                   "fitHeight": false, "maxWidth": 1.0])
@@ -386,9 +391,9 @@ final class PagesView: NSView {
         if bare {
             switch e.charactersIgnoringModifiers {
             case "f": window?.toggleFullScreen(nil); return
-            case "t": send(#selector(AppDelegate.toggleThumbs(_:))); return
-            case "]": send(#selector(AppDelegate.nextChapter(_:))); return
-            case "[": send(#selector(AppDelegate.previousChapter(_:))); return
+            case "t": send(#selector(ReaderWindowController.toggleThumbs(_:))); return
+            case "]": send(#selector(ReaderWindowController.nextChapter(_:))); return
+            case "[": send(#selector(ReaderWindowController.previousChapter(_:))); return
             default: break
             }
             if e.keyCode == 53, window?.styleMask.contains(.fullScreen) == true {  // esc
@@ -400,7 +405,7 @@ final class PagesView: NSView {
         var y = clip.bounds.minY
         let forward = [121, 125, 124].contains(e.keyCode) || (e.keyCode == 49 && !e.modifierFlags.contains(.shift))
         if forward, clip.bounds.maxY >= frame.height - 1 {   // already at the end → next chapter
-            return send(#selector(AppDelegate.nextChapter(_:)))
+            return send(#selector(ReaderWindowController.nextChapter(_:)))
         }
         switch e.keyCode {
         case 49: y += e.modifierFlags.contains(.shift) ? -page : page  // space
@@ -426,12 +431,11 @@ final class PagesView: NSView {
     }
 }
 
-// MARK: - App
+// MARK: - Reader window: one chapter with its own position, zoom, sidebar and loading queues
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTableViewDelegate,
-                         NSMenuItemValidation, NSMenuDelegate {
-    private var window: NSWindow!
-    private let scrollView = NSScrollView()
+final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate,
+                                    NSMenuItemValidation {
+    let scrollView = NSScrollView()
     private let pagesView = PagesView()
     private let thumbScroll = NSScrollView()
     private let thumbTable = NSTableView()
@@ -460,31 +464,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
     private var generation = 0      // bumps on chapter open; drops stale async results
     private var openToken = 0       // latest open request wins
     private var currentPage = -1
-    private var scrollMonitor: Any?
     private var live = Set<Int>()   // pages with full image loaded or loading
-    private var chapter: URL?
+    private(set) var chapter: URL?
+    private var pending: URL?       // being loaded
     private var siblings: [URL] = []
     private var lastSize = CGSize.zero
-    private var opened = false
+    var onClose: ((ReaderWindowController) -> Void)?
 
-    private var settingsWindow: NSWindow?
-    private let fitPopup = NSPopUpButton()
-    private let speedPopup = NSPopUpButton()
-    private let widthSlider = NSSlider(value: 100, minValue: 30, maxValue: 100, target: nil, action: nil)
-    private let widthLabel = NSTextField(labelWithString: "")
-    private let thumbsCheck = NSButton(checkboxWithTitle: "Show thumbnail sidebar", target: nil, action: nil)
+    /// No chapter shown or loading: safe to reuse for the next open.
+    var isEmpty: Bool { chapter == nil && pending == nil }
 
-    func applicationWillFinishLaunching(_ n: Notification) {
-        Settings.register()
-        buildMenu()
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 1000),
-                          styleMask: [.titled, .closable, .miniaturizable, .resizable],
-                          backing: .buffered, defer: false)
+    /// Already showing (or loading) this path: the chapter itself or its series folder.
+    func matches(_ key: String) -> Bool {
+        [chapter, pending, chapter?.deletingLastPathComponent()].contains { $0.map(Library.key) == key }
+    }
+
+    init() {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 1000),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                              backing: .buffered, defer: false)
+        super.init(window: window)
         window.title = "PageFall"
-        window.center()
-        window.setFrameAutosaveName("MainWindow")
         window.collectionBehavior = .fullScreenPrimary
         window.appearance = NSAppearance(named: .darkAqua)
+        window.tabbingIdentifier = "PageFall"   // windows can merge into tabs
+        window.isReleasedWhenClosed = false     // owned by this controller
+        window.delegate = self
 
         scrollView.hasVerticalScroller = true
         scrollView.hasHorizontalScroller = true
@@ -511,62 +516,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
         thumbScroll.autohidesScrollers = true
         thumbScroll.isHidden = !Settings.showThumbs
         window.contentView = SidebarContainer(side: thumbScroll, main: scrollView, hud: hud, sideWidth: thumbWidth + 30)
-        updateScrollMonitor()
+        window.initialFirstResponder = pagesView
 
         NotificationCenter.default.addObserver(self, selector: #selector(viewportChanged),
             name: NSView.boundsDidChangeNotification, object: scrollView.contentView)
         NotificationCenter.default.addObserver(self, selector: #selector(sizeChanged),
             name: NSView.frameDidChangeNotification, object: scrollView.contentView)
     }
+    required init?(coder: NSCoder) { fatalError() }
 
-    func applicationDidFinishLaunching(_ n: Notification) {
-        window.makeKeyAndOrderFront(nil)
-        window.makeFirstResponder(pagesView)
-        NSApp.activate(ignoringOtherApps: true)
-        let args = CommandLine.arguments.dropFirst().filter { !$0.hasPrefix("-") }
-        if let a = args.first { open(URL(fileURLWithPath: a)) }
-        DispatchQueue.main.async {
-            guard !self.opened else { return }
-            if let last = Settings.recents.first, FileManager.default.fileExists(atPath: last) {
-                self.open(URL(fileURLWithPath: last))
-            } else {
-                self.openDocument(nil)
-            }
-        }
+    func windowWillClose(_ n: Notification) {
+        savePosition()
+        decodeQueue.cancelAllOperations()
+        thumbQueue.cancelAllOperations()
+        NotificationCenter.default.removeObserver(self)
+        onClose?(self)
     }
-
-    func applicationWillTerminate(_ n: Notification) { savePosition() }
-
-    func application(_ app: NSApplication, open urls: [URL]) {
-        if let u = urls.first { open(u) }
-    }
-
-    func applicationShouldTerminateAfterLastWindowClosed(_ app: NSApplication) -> Bool { true }
 
     // MARK: Opening
 
-    @objc func openDocument(_ sender: Any?) {
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = true
-        panel.allowedContentTypes = [.image, .folder, .zip] + [UTType(filenameExtension: "cbz")].compactMap { $0 }
-        panel.message = "Choose a folder, a .cbz/.zip, or an image"
-        panel.beginSheetModal(for: window) { r in
-            if r == .OK, let u = panel.url { self.open(u) }
-        }
-    }
-
     /// Loads in the background so big folders, archives or network drives never freeze the UI.
-    private func open(_ url: URL) {
-        opened = true
+    func open(_ url: URL) {
         openToken += 1
         let token = openToken
-        window.title = "Loading \(url.lastPathComponent)…"
+        pending = url
+        window?.title = "Loading \(url.lastPathComponent)…"
         let targetWidthPx = NSScreen.screens.map { $0.frame.width * $0.backingScaleFactor }.max() ?? 3000
         DispatchQueue.global(qos: .userInitiated).async {
             let loaded = Library.load(url, targetWidthPx: targetWidthPx)
             DispatchQueue.main.async {
-                guard token == self.openToken else { return }
+                guard token == self.openToken, self.window?.isVisible == true else { return }
                 self.show(loaded)
             }
         }
@@ -586,6 +565,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
         live.removeAll()
         generation += 1
         currentPage = -1
+        pending = nil
         chapter = l.chapter
         siblings = l.siblings
         pagesView.setPages(l.pages)
@@ -593,31 +573,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
         scrollView.magnification = 1
         relayout(force: true)
         scroll(toPosition: l.start ?? saved)
+        window?.representedURL = l.chapter   // proxy icon + path menu in the title bar
         NSDocumentController.shared.noteNewRecentDocumentURL(l.chapter)
         if l.pages.isEmpty {
-            window.title = "\(l.chapter.lastPathComponent) — no images"
+            window?.title = "\(l.chapter.lastPathComponent) — no images"
             flashHUD("No images")
         }
-    }
-
-    @objc private func openRecent(_ item: NSMenuItem) {
-        guard let path = item.representedObject as? String else { return }
-        open(URL(fileURLWithPath: path))
-    }
-
-    @objc private func clearRecents(_ s: Any?) { Settings.recents = [] }
-
-    /// Rebuilds File ▸ Open Recent each time it opens.
-    func menuNeedsUpdate(_ menu: NSMenu) {
-        menu.removeAllItems()
-        for path in Settings.recents where FileManager.default.fileExists(atPath: path) {
-            let item = NSMenuItem(title: (path as NSString).lastPathComponent, action: #selector(openRecent(_:)), keyEquivalent: "")
-            item.representedObject = path
-            item.toolTip = path
-            menu.addItem(item)
-        }
-        if !menu.items.isEmpty { menu.addItem(.separator()) }
-        menu.addItem(NSMenuItem(title: "Clear Menu", action: #selector(clearRecents(_:)), keyEquivalent: ""))
     }
 
     // MARK: Chapters
@@ -647,6 +608,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
     // MARK: Go to page
 
     @objc func goToPage(_ s: Any?) {
+        guard let window else { return }
         let n = pagesView.pages.count
         guard n > 0 else { return }
         let alert = NSAlert()
@@ -662,7 +624,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
             guard r == .alertFirstButtonReturn,
                   let p = Int(field.stringValue.trimmingCharacters(in: .whitespaces)) else { return }
             self.scroll(toPosition: Double(min(max(p, 1), n) - 1))
-            self.window.makeFirstResponder(self.pagesView)
+            window.makeFirstResponder(self.pagesView)
         }
     }
 
@@ -670,7 +632,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
 
     private func flashHUD(_ text: String) {
         hud.label.stringValue = text
-        window.contentView?.needsLayout = true
+        window?.contentView?.needsLayout = true
         hud.alphaValue = 1
         hudFade?.cancel()
         let fade = DispatchWorkItem { [weak self] in
@@ -698,7 +660,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
         scrollTo(y: tops[i] + CGFloat(pos - Double(i)) * pagesView.pages[i].layer.frame.height)
     }
 
-    private func savePosition() {
+    func savePosition() {
         guard let c = chapter, !pagesView.pages.isEmpty else { return }
         Settings.positions[Library.key(c)] = readingPosition()
     }
@@ -714,6 +676,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
     }
 
     @objc private func sizeChanged() { relayout(force: false) }
+
+    /// Called when page fit or max width changes app-wide.
+    func applyLayoutSettings() {
+        scrollView.magnification = 1
+        relayout(force: true)
+    }
 
     /// Re-fit pages to the window; keeps the reading position anchored to the current page.
     private func relayout(force: Bool) {
@@ -774,7 +742,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
         if center != currentPage {
             currentPage = center
             let name = chapter?.lastPathComponent ?? ""
-            window.title = "\(name) — \(center + 1)/\(pages.count)"
+            window?.title = "\(name) — \(center + 1)/\(pages.count)"
             flashHUD("\(center + 1) / \(pages.count)")
             thumbTable.selectRowIndexes([center], byExtendingSelection: false)
             centerThumb(center)
@@ -835,18 +803,154 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
         let row = thumbTable.clickedRow
         guard row >= 0 else { return }
         scrollTo(y: pagesView.tops[row])
-        window.makeFirstResponder(pagesView)
+        window?.makeFirstResponder(pagesView)
     }
 
+    /// This window's sidebar; also becomes the default for new windows.
     @objc func toggleThumbs(_ s: Any?) {
-        thumbScroll.isHidden.toggle()
-        window.contentView?.needsLayout = true
+        setSidebar(visible: thumbScroll.isHidden)
         Settings.showThumbs = !thumbScroll.isHidden
-        if !thumbScroll.isHidden, currentPage >= 0 { centerThumb(currentPage) }
-        syncSettingsUI()
+        AppDelegate.shared.syncSettingsUI()
     }
 
-    // MARK: Page fit
+    func setSidebar(visible: Bool) {
+        thumbScroll.isHidden = !visible
+        window?.contentView?.needsLayout = true
+        if visible, currentPage >= 0 { centerThumb(currentPage) }
+    }
+
+    // MARK: Zoom
+
+    private func zoom(to m: CGFloat) {
+        let vis = scrollView.documentVisibleRect
+        scrollView.setMagnification(m, centeredAt: NSPoint(x: vis.midX, y: vis.midY))
+    }
+    @objc func zoomIn(_ s: Any?) { zoom(to: scrollView.magnification * 1.25) }
+    @objc func zoomOut(_ s: Any?) { zoom(to: scrollView.magnification / 1.25) }
+    @objc func actualSize(_ s: Any?) { zoom(to: 1) }
+
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        switch item.action {
+        case #selector(toggleThumbs(_:)):
+            item.state = thumbScroll.isHidden ? .off : .on
+        case #selector(goToPage(_:)):
+            return !pagesView.pages.isEmpty
+        case #selector(nextChapter(_:)), #selector(previousChapter(_:)):
+            return chapter != nil
+        default: break
+        }
+        return true
+    }
+}
+
+// MARK: - App: menus, settings, recents; routes opens to reader windows
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenuDelegate {
+    static var shared: AppDelegate { NSApp.delegate as! AppDelegate }
+
+    private var readers: [ReaderWindowController] = []
+    private var scrollMonitor: Any?
+
+    private var settingsWindow: NSWindow?
+    private let fitPopup = NSPopUpButton()
+    private let speedPopup = NSPopUpButton()
+    private let widthSlider = NSSlider(value: 100, minValue: 30, maxValue: 100, target: nil, action: nil)
+    private let widthLabel = NSTextField(labelWithString: "")
+    private let thumbsCheck = NSButton(checkboxWithTitle: "Show thumbnail sidebar", target: nil, action: nil)
+
+    func applicationWillFinishLaunching(_ n: Notification) {
+        Settings.register()
+        buildMenu()
+        updateScrollMonitor()
+    }
+
+    func applicationDidFinishLaunching(_ n: Notification) {
+        NSApp.activate(ignoringOtherApps: true)
+        let args = CommandLine.arguments.dropFirst().filter { !$0.hasPrefix("-") }
+        args.forEach { open(URL(fileURLWithPath: $0)) }
+        // Finder/Dock opens arrive around launch; only restore if nothing was asked for.
+        DispatchQueue.main.async {
+            guard self.readers.isEmpty else { return }
+            let fm = FileManager.default
+            let restore = Settings.openWindows.filter { fm.fileExists(atPath: $0) }
+            let fallback = Settings.recents.first.map { [$0] }?.filter { fm.fileExists(atPath: $0) } ?? []
+            let paths = restore.isEmpty ? fallback : restore
+            if paths.isEmpty { self.openDocument(nil) }
+            paths.forEach { self.open(URL(fileURLWithPath: $0)) }
+        }
+    }
+
+    func applicationWillTerminate(_ n: Notification) {
+        readers.forEach { $0.savePosition() }
+        Settings.openWindows = readers.compactMap { $0.chapter.map(Library.key) }
+    }
+
+    func application(_ app: NSApplication, open urls: [URL]) {
+        urls.forEach(open)
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ app: NSApplication) -> Bool { true }
+
+    // MARK: Opening
+
+    @objc func openDocument(_ sender: Any?) {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = true
+        panel.allowedContentTypes = [.image, .folder, .zip] + [UTType(filenameExtension: "cbz")].compactMap { $0 }
+        panel.message = "Choose folders, .cbz/.zip files, or an image — each opens in its own window"
+        panel.begin { r in
+            if r == .OK { panel.urls.forEach(self.open) }
+        }
+    }
+
+    /// Already open → bring that window forward; otherwise reuse an empty window or make a new one.
+    func open(_ url: URL) {
+        if let r = readers.first(where: { $0.matches(Library.key(url)) }) {
+            r.showWindow(nil)
+            return
+        }
+        let r = readers.first(where: \.isEmpty) ?? newReader()
+        r.open(url)
+        r.showWindow(nil)
+    }
+
+    private func newReader() -> ReaderWindowController {
+        let r = ReaderWindowController()
+        let w = r.window!
+        if let front = readers.compactMap(\.window).first(where: \.isKeyWindow) ?? readers.last?.window {
+            w.setFrame(front.frame.offsetBy(dx: 26, dy: -26), display: false)   // cascade
+        } else {
+            w.center()
+            w.setFrameAutosaveName("MainWindow")
+        }
+        r.onClose = { [weak self] closed in self?.readers.removeAll { $0 === closed } }
+        readers.append(r)
+        return r
+    }
+
+    @objc private func openRecent(_ item: NSMenuItem) {
+        guard let path = item.representedObject as? String else { return }
+        open(URL(fileURLWithPath: path))
+    }
+
+    @objc private func clearRecents(_ s: Any?) { Settings.recents = [] }
+
+    /// Rebuilds File ▸ Open Recent each time it opens.
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        for path in Settings.recents where FileManager.default.fileExists(atPath: path) {
+            let item = NSMenuItem(title: (path as NSString).lastPathComponent, action: #selector(openRecent(_:)), keyEquivalent: "")
+            item.representedObject = path
+            item.toolTip = path
+            menu.addItem(item)
+        }
+        if !menu.items.isEmpty { menu.addItem(.separator()) }
+        menu.addItem(NSMenuItem(title: "Clear Menu", action: #selector(clearRecents(_:)), keyEquivalent: ""))
+    }
+
+    // MARK: Page fit (app-wide)
 
     @objc func fitWidth(_ s: Any?) { setFit(height: false) }
     @objc func fitHeight(_ s: Any?) { setFit(height: true) }
@@ -854,18 +958,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
 
     private func setFit(height: Bool) {
         Settings.fitHeight = height
-        scrollView.magnification = 1
-        relayout(force: true)
+        readers.forEach { $0.applyLayoutSettings() }
         syncSettingsUI()
     }
 
     @objc private func widthChanged(_ s: NSSlider) {
         Settings.maxWidth = (s.doubleValue / 5).rounded() * 5 / 100   // 5% steps
-        relayout(force: true)
+        readers.forEach { $0.applyLayoutSettings() }
         syncSettingsUI()
     }
 
-    // MARK: Scroll speed
+    @objc private func thumbsCheckChanged(_ s: NSButton) {
+        Settings.showThumbs = s.state == .on
+        readers.forEach { $0.setSidebar(visible: Settings.showThumbs) }
+    }
+
+    // MARK: Scroll speed (app-wide)
 
     @objc func setScrollSpeed(_ item: NSMenuItem) { applySpeed(item.representedObject as? Double ?? 1) }
     @objc private func speedPopupChanged(_ s: NSPopUpButton) { applySpeed(Settings.speeds[s.indexOfSelectedItem]) }
@@ -880,10 +988,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
     private func updateScrollMonitor() {
         if let m = scrollMonitor { NSEvent.removeMonitor(m); scrollMonitor = nil }
         guard Settings.scrollSpeed != 1 else { return }
-        scrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] e in
-            guard let self, e.window === self.window,
-                  let hit = self.window.contentView?.hitTest(e.locationInWindow),
-                  hit.isDescendant(of: self.scrollView) else { return e }
+        scrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { e in
+            guard let reader = e.window?.windowController as? ReaderWindowController,
+                  let hit = e.window?.contentView?.hitTest(e.locationInWindow),
+                  hit.isDescendant(of: reader.scrollView) else { return e }
             return scaledScroll(e, by: Settings.scrollSpeed)
         }
     }
@@ -903,7 +1011,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
             widthSlider.widthAnchor.constraint(equalToConstant: 180).isActive = true
             widthLabel.font = .monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
             thumbsCheck.target = self
-            thumbsCheck.action = #selector(toggleThumbs(_:))
+            thumbsCheck.action = #selector(thumbsCheckChanged(_:))
 
             let label = { (s: String) in NSTextField(labelWithString: s) }
             let grid = NSGridView(views: [
@@ -920,6 +1028,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
             let w = NSWindow(contentRect: .zero, styleMask: [.titled, .closable], backing: .buffered, defer: false)
             w.title = "PageFall Settings"
             w.isReleasedWhenClosed = false
+            w.tabbingMode = .disallowed
+            w.isExcludedFromWindowsMenu = true
             let content = NSView()
             content.addSubview(grid)
             NSLayoutConstraint.activate([
@@ -937,43 +1047,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
     }
 
     /// Settings can change from menu, keys or the window; keep the window's controls in step.
-    private func syncSettingsUI() {
+    func syncSettingsUI() {
         guard settingsWindow != nil else { return }
         fitPopup.selectItem(at: Settings.fitHeight ? 1 : 0)
         speedPopup.selectItem(at: Settings.speeds.firstIndex(of: Settings.scrollSpeed) ?? 2)
         widthSlider.doubleValue = Settings.maxWidth * 100
         widthLabel.stringValue = "\(Int((Settings.maxWidth * 100).rounded()))%"
-        thumbsCheck.state = thumbScroll.isHidden ? .off : .on
+        thumbsCheck.state = Settings.showThumbs ? .on : .off
     }
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         switch item.action {
         case #selector(setScrollSpeed(_:)):
             item.state = (item.representedObject as? Double) == Settings.scrollSpeed ? .on : .off
-        case #selector(toggleThumbs(_:)):
-            item.state = thumbScroll.isHidden ? .off : .on
         case #selector(fitWidth(_:)):
             item.state = Settings.fitHeight ? .off : .on
         case #selector(fitHeight(_:)):
             item.state = Settings.fitHeight ? .on : .off
-        case #selector(goToPage(_:)):
-            return !pagesView.pages.isEmpty
-        case #selector(nextChapter(_:)), #selector(previousChapter(_:)):
-            return chapter != nil
         default: break
         }
         return true
     }
-
-    // MARK: Zoom
-
-    private func zoom(to m: CGFloat) {
-        let vis = scrollView.documentVisibleRect
-        scrollView.setMagnification(m, centeredAt: NSPoint(x: vis.midX, y: vis.midY))
-    }
-    @objc func zoomIn(_ s: Any?) { zoom(to: scrollView.magnification * 1.25) }
-    @objc func zoomOut(_ s: Any?) { zoom(to: scrollView.magnification / 1.25) }
-    @objc func actualSize(_ s: Any?) { zoom(to: 1) }
 
     // MARK: Menu
 
@@ -1003,14 +1097,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
         recentItem.submenu!.delegate = self
 
         sub("PageFall", [mi("About PageFall", #selector(NSApplication.orderFrontStandardAboutPanel(_:)), ""),
-                        .separator(),
-                        mi("Settings…", #selector(showSettings(_:)), ","),
-                        .separator(),
-                        mi("Hide PageFall", #selector(NSApplication.hide(_:)), "h"),
-                        mi("Hide Others", #selector(NSApplication.hideOtherApplications(_:)), "h", [.command, .option]),
-                        mi("Show All", #selector(NSApplication.unhideAllApplications(_:)), ""),
-                        .separator(),
-                        mi("Quit PageFall", #selector(NSApplication.terminate(_:)), "q")])
+                         .separator(),
+                         mi("Settings…", #selector(showSettings(_:)), ","),
+                         .separator(),
+                         mi("Hide PageFall", #selector(NSApplication.hide(_:)), "h"),
+                         mi("Hide Others", #selector(NSApplication.hideOtherApplications(_:)), "h", [.command, .option]),
+                         mi("Show All", #selector(NSApplication.unhideAllApplications(_:)), ""),
+                         .separator(),
+                         mi("Quit PageFall", #selector(NSApplication.terminate(_:)), "q")])
         sub("File", [mi("Open…", #selector(openDocument(_:)), "o"),
                      recentItem,
                      .separator(),
@@ -1018,18 +1112,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
         sub("View", [mi("Fit Width", #selector(fitWidth(_:)), "1"),
                      mi("Fit Height", #selector(fitHeight(_:)), "2"),
                      .separator(),
-                     mi("Zoom In", #selector(zoomIn(_:)), "="),
-                     mi("Zoom Out", #selector(zoomOut(_:)), "-"),
-                     mi("Actual Size", #selector(actualSize(_:)), "0"),
+                     mi("Zoom In", #selector(ReaderWindowController.zoomIn(_:)), "="),
+                     mi("Zoom Out", #selector(ReaderWindowController.zoomOut(_:)), "-"),
+                     mi("Actual Size", #selector(ReaderWindowController.actualSize(_:)), "0"),
                      .separator(),
-                     mi("Show Thumbnails", #selector(toggleThumbs(_:)), "s", [.command, .control]),
+                     mi("Show Thumbnails", #selector(ReaderWindowController.toggleThumbs(_:)), "s", [.command, .control]),
                      speedMenu,
                      .separator(),
                      mi("Enter Full Screen", #selector(NSWindow.toggleFullScreen(_:)), "f", [.command, .control])])
-        sub("Go", [mi("Go to Page…", #selector(goToPage(_:)), "g"),
+        sub("Go", [mi("Go to Page…", #selector(ReaderWindowController.goToPage(_:)), "g"),
                    .separator(),
-                   mi("Next Chapter", #selector(nextChapter(_:)), "]"),
-                   mi("Previous Chapter", #selector(previousChapter(_:)), "[")])
+                   mi("Next Chapter", #selector(ReaderWindowController.nextChapter(_:)), "]"),
+                   mi("Previous Chapter", #selector(ReaderWindowController.previousChapter(_:)), "[")])
         sub("Window", [mi("Minimize", #selector(NSWindow.performMiniaturize(_:)), "m"),
                        mi("Zoom", #selector(NSWindow.performZoom(_:)), ""),
                        .separator(),

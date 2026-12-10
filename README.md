@@ -28,6 +28,12 @@ PageFall opens a folder of images or a `.cbz`/`.zip` archive and shows every pag
 - Remembers your position in every chapter and reopens the last one at launch.
 - Open Recent (last 10).
 
+**Windows**
+- Every folder or archive opens in its own window, each with its own chapter, position, zoom and sidebar.
+- Switch windows with ⌘\` or the Window menu. Use Window → Merge All Windows to read in tabs.
+- Opening something that's already open brings its window forward instead of duplicating it.
+- The windows you had open are restored at the next launch.
+
 **Navigation**
 - Thumbnail sidebar that follows the current page; click a thumbnail to jump.
 - Go to Page (⌘G).
@@ -120,7 +126,7 @@ My Series/
 └── ...
 ```
 
-Open `My Series/` to continue reading, or open any chapter directly. Chapters are sorted naturally, and folders without images are skipped.
+Open `My Series/` to continue reading, or open any chapter directly. Open several to read them side by side in separate windows or tabs. Chapters are sorted naturally, and folders without images are skipped.
 
 ## Keyboard shortcuts
 
@@ -140,7 +146,8 @@ Open `My Series/` to continue reading, or open any chapter directly. Chapters ar
 | `F` or ⌃⌘F | Toggle full screen |
 | Esc | Leave full screen |
 | ⌘, | Settings |
-| ⌘O | Open |
+| ⌘O | Open (each choice opens in its own window) |
+| ⌘\` / ⇧⌘\` | Next / previous window |
 | ⌘M / ⌘H / ⌘W / ⌘Q | Minimize / Hide / Close / Quit |
 
 ## Settings
@@ -191,7 +198,6 @@ rm -rf ~/Library/Caches/PageFall
 - Very tall webtoon strips (over 16384 px) are downscaled to fit GPU texture limits.
 - File names inside some older Japanese-encoded zips may extract garbled, which can affect page order.
 - Folders aren't watched for changes; reopen a chapter to pick up new pages.
-- One window at a time.
 
 ## License
 
